@@ -1,0 +1,12 @@
+# Binaries
+bin/
+*.exe
+*.out
+
+# Environment secrets
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/

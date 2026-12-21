@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: payment-gateway
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: LOG_FORMAT
+        value: json
+      - key: DB_SCHEMA
+        value: payments
+      - key: DB_AUTO_MIGRATE
+        value: "true"
+      - key: API_KEYS
+        generateValue: true
+      - key: WEBHOOK_SIGNING_SECRET
+        generateValue: true
+      # Reuse the same Supabase PostgreSQL DATABASE_URL as Auth App (isolated in `payments` schema):
+      # - key: DATABASE_URL
+      #   sync: false
