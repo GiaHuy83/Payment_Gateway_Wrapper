@@ -14,6 +14,7 @@ import (
 
 	_ "github.com/lib/pq"
 
+	"payment-gateway/internal/adapter/console"
 	"payment-gateway/internal/adapter/forwarder"
 	httpserver "payment-gateway/internal/adapter/http"
 	"payment-gateway/internal/adapter/mcp"
@@ -119,7 +120,18 @@ func main() {
 	)
 
 	paymentSvc := service.NewPaymentService(repo, registry, fwd, cfg.CallbackBaseURL, logger)
+
+	// Load any dynamically configured PSP keys saved via the Admin Console (`payments.provider_configs`).
+	loadCtx, loadCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := paymentSvc.LoadProvidersFromDB(loadCtx); err != nil {
+		logger.Warn("failed to load dynamic provider configs from DB", "err", err)
+	}
+	loadCancel()
+
 	apiServer := httpserver.New(paymentSvc, cfg.APIKeys, registry.List(), logger)
+
+	consoleHandler := console.NewHandler(paymentSvc, cfg.APIKeys, cfg.AppURL, cfg.CallbackBaseURL, cfg.DBSchema)
+	apiServer.MountConsole(consoleHandler)
 
 	mcpServer := mcp.NewServer(mcp.Config{
 		BaseURL:              cfg.AppURL,

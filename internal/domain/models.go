@@ -128,11 +128,39 @@ type DownstreamWebhookPayload struct {
 
 // WebhookDeliveryRecord tracks outbound forwarding attempts for observability.
 type WebhookDeliveryRecord struct {
-	EventID        string
-	PaymentID      string
-	CallbackURL    string
-	Status         string // PENDING | DELIVERED | FAILED
-	AttemptCount   int
-	LastHTTPStatus int
-	LastError      string
+	EventID        string    `json:"event_id"`
+	PaymentID      string    `json:"payment_id"`
+	CallbackURL    string    `json:"callback_url"`
+	Status         string    `json:"status"` // PENDING | DELIVERED | FAILED
+	AttemptCount   int       `json:"attempt_count"`
+	LastHTTPStatus int       `json:"last_http_status"`
+	LastError      string    `json:"last_error,omitempty"`
+	CreatedAt      time.Time `json:"created_at,omitempty"`
+}
+
+// ListPaymentsFilter filters transactions in the Admin Console.
+type ListPaymentsFilter struct {
+	Status   PaymentStatus
+	Provider string
+	Search   string
+	Limit    int
+	Offset   int
+}
+
+// TransactionStats aggregates ledger metrics for the Admin Console overview.
+type TransactionStats struct {
+	TotalCount       int64            `json:"total_count"`
+	SucceededCount   int64            `json:"succeeded_count"`
+	PendingCount     int64            `json:"pending_count"`
+	FailedCount      int64            `json:"failed_count"`
+	RefundedCount    int64            `json:"refunded_count"`
+	VolumeByCurrency map[string]int64 `json:"volume_by_currency"`
+}
+
+// ProviderConfigRecord persists dynamic PSP credentials in `payments.provider_configs`.
+type ProviderConfigRecord struct {
+	Provider  string            `json:"provider"`
+	Enabled   bool              `json:"enabled"`
+	Config    map[string]string `json:"config"`
+	UpdatedAt time.Time         `json:"updated_at"`
 }

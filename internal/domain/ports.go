@@ -45,6 +45,18 @@ type PaymentRepository interface {
 	ApplyWebhookEvent(ctx context.Context, event UnifiedWebhookEvent, rawPayload string) (*Payment, bool, error)
 	// RecordWebhookDelivery persists the final outcome of an outbound webhook forwarding attempt.
 	RecordWebhookDelivery(ctx context.Context, rec WebhookDeliveryRecord) error
+	// ListPayments returns transactions matching filter ordered by created_at DESC.
+	ListPayments(ctx context.Context, filter ListPaymentsFilter) ([]*Payment, int64, error)
+	// GetTransactionStats returns aggregate transaction counts and succeeded volume.
+	GetTransactionStats(ctx context.Context) (*TransactionStats, error)
+	// ListWebhookDeliveries returns outbound forwarding attempts for a payment.
+	ListWebhookDeliveries(ctx context.Context, paymentID string) ([]WebhookDeliveryRecord, error)
+	// ListProviderConfigs returns all persisted PSP configurations.
+	ListProviderConfigs(ctx context.Context) ([]ProviderConfigRecord, error)
+	// GetProviderConfig returns the persisted configuration for a single PSP.
+	GetProviderConfig(ctx context.Context, provider string) (*ProviderConfigRecord, error)
+	// UpsertProviderConfig inserts or updates a PSP's configuration.
+	UpsertProviderConfig(ctx context.Context, rec ProviderConfigRecord) error
 }
 
 // WebhookForwarder asynchronously delivers HMAC-SHA256 signed standardized webhook events

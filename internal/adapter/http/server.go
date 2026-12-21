@@ -60,6 +60,17 @@ func (s *Server) MountMCP(handler http.Handler) {
 	}
 }
 
+// MountConsole attaches the embedded Admin Console UI & API at /console (and redirects / -> /console).
+func (s *Server) MountConsole(handler http.Handler) {
+	if handler != nil {
+		s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/console", http.StatusFound)
+		})
+		s.mux.Handle("/console", handler)
+		s.mux.Handle("/console/", handler)
+	}
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
@@ -95,7 +106,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":    "ok",
-		"providers": s.providers,
+		"providers": s.svc.ActiveProviders(),
 	})
 }
 

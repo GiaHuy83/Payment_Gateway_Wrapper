@@ -37,6 +37,14 @@ func (r *Registry) Register(p domain.PaymentProvider) error {
 	return nil
 }
 
+// Unregister removes a PaymentProvider adapter from active routing.
+func (r *Registry) Unregister(name string) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.providers, key)
+}
+
 // Get resolves a PaymentProvider adapter by name (case-insensitive).
 func (r *Registry) Get(name string) (domain.PaymentProvider, error) {
 	key := strings.ToLower(strings.TrimSpace(name))

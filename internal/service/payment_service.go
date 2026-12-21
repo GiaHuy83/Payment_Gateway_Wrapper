@@ -14,6 +14,9 @@ import (
 	"time"
 
 	"payment-gateway/internal/adapter/provider"
+	"payment-gateway/internal/adapter/provider/payos"
+	"payment-gateway/internal/adapter/provider/stripe"
+	"payment-gateway/internal/adapter/provider/vnpay"
 	"payment-gateway/internal/domain"
 )
 
@@ -47,9 +50,192 @@ func NewPaymentService(
 	}
 }
 
-// HealthCheck checks repository connectivity and returns active provider names.
+// HealthCheck checks repository connectivity.
 func (s *PaymentService) HealthCheck(ctx context.Context) error {
 	return s.repo.Ping(ctx)
+}
+
+// ActiveProviders returns the currently registered PSP provider names.
+func (s *PaymentService) ActiveProviders() []string {
+	return s.registry.List()
+}
+
+// ListPayments returns filtered, paginated transactions for the Admin Console.
+func (s *PaymentService) ListPayments(ctx context.Context, filter domain.ListPaymentsFilter) ([]*domain.Payment, int64, error) {
+	return s.repo.ListPayments(ctx, filter)
+}
+
+// GetTransactionStats returns aggregate metrics for the Admin Console.
+func (s *PaymentService) GetTransactionStats(ctx context.Context) (*domain.TransactionStats, error) {
+	return s.repo.GetTransactionStats(ctx)
+}
+
+// ListWebhookDeliveries returns outbound webhook forwarding attempts for a payment.
+func (s *PaymentService) ListWebhookDeliveries(ctx context.Context, paymentID string) ([]domain.WebhookDeliveryRecord, error) {
+	return s.repo.ListWebhookDeliveries(ctx, paymentID)
+}
+
+var secretConfigKeys = map[string]bool{
+	"api_key":        true,
+	"checksum_key":   true,
+	"hash_secret":    true,
+	"secret_key":     true,
+	"webhook_secret": true,
+}
+
+// ListProviderConfigs returns all supported PSP configs with secret fields masked for safe UI display.
+func (s *PaymentService) ListProviderConfigs(ctx context.Context) ([]domain.ProviderConfigRecord, error) {
+	saved, err := s.repo.ListProviderConfigs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]domain.ProviderConfigRecord, len(saved))
+	for _, r := range saved {
+		byName[r.Provider] = r
+	}
+
+	supported := []string{"payos", "vnpay", "stripe"}
+	activeSet := make(map[string]bool)
+	for _, p := range s.registry.List() {
+		activeSet[p] = true
+	}
+
+	out := make([]domain.ProviderConfigRecord, 0, len(supported))
+	for _, name := range supported {
+		rec, ok := byName[name]
+		if !ok {
+			rec = domain.ProviderConfigRecord{
+				Provider: name,
+				Enabled:  activeSet[name],
+				Config:   defaultProviderFields(name),
+			}
+		}
+		masked := make(map[string]string, len(rec.Config))
+		for k, v := range rec.Config {
+			if secretConfigKeys[k] && v != "" {
+				masked[k] = maskSecret(v)
+			} else {
+				masked[k] = v
+			}
+		}
+		rec.Config = masked
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+// SaveProviderConfig persists PSP credentials in `payments.provider_configs` and hot-reloads
+// the adapter in ProviderRegistry immediately (zero downtime, no Render restart required).
+func (s *PaymentService) SaveProviderConfig(ctx context.Context, providerName string, enabled bool, incoming map[string]string) error {
+	name := strings.ToLower(strings.TrimSpace(providerName))
+	if name != "payos" && name != "vnpay" && name != "stripe" {
+		return fmt.Errorf("%w: unsupported provider %q", domain.ErrInvalidInput, providerName)
+	}
+
+	merged := defaultProviderFields(name)
+	if existing, err := s.repo.GetProviderConfig(ctx, name); err == nil {
+		for k, v := range existing.Config {
+			merged[k] = v
+		}
+	}
+	for k, v := range incoming {
+		trimmed := strings.TrimSpace(v)
+		// If UI sends empty or masked placeholder for a secret field, preserve existing stored secret.
+		if secretConfigKeys[k] && (trimmed == "" || strings.Contains(trimmed, "••••")) {
+			continue
+		}
+		merged[k] = trimmed
+	}
+
+	rec := domain.ProviderConfigRecord{
+		Provider: name,
+		Enabled:  enabled,
+		Config:   merged,
+	}
+	if err := s.repo.UpsertProviderConfig(ctx, rec); err != nil {
+		return err
+	}
+	s.applyProviderConfig(rec)
+	return nil
+}
+
+// LoadProvidersFromDB loads all persisted PSP configs from `payments.provider_configs` at startup
+// and registers/unregisters adapters in ProviderRegistry.
+func (s *PaymentService) LoadProvidersFromDB(ctx context.Context) error {
+	configs, err := s.repo.ListProviderConfigs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rec := range configs {
+		s.applyProviderConfig(rec)
+	}
+	return nil
+}
+
+func (s *PaymentService) applyProviderConfig(rec domain.ProviderConfigRecord) {
+	if !rec.Enabled {
+		s.registry.Unregister(rec.Provider)
+		s.logger.Info("provider disabled via dynamic config", "provider", rec.Provider)
+		return
+	}
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	switch rec.Provider {
+	case "payos":
+		_ = s.registry.Register(payos.New(payos.Config{
+			BaseURL:     rec.Config["base_url"],
+			ClientID:    rec.Config["client_id"],
+			APIKey:      rec.Config["api_key"],
+			ChecksumKey: rec.Config["checksum_key"],
+		}, httpClient))
+	case "vnpay":
+		_ = s.registry.Register(vnpay.New(vnpay.Config{
+			PaymentURL: rec.Config["payment_url"],
+			APIURL:     rec.Config["api_url"],
+			TmnCode:    rec.Config["tmn_code"],
+			HashSecret: rec.Config["hash_secret"],
+		}))
+	case "stripe":
+		_ = s.registry.Register(stripe.New(stripe.Config{
+			APIBaseURL:    rec.Config["api_base_url"],
+			SecretKey:     rec.Config["secret_key"],
+			WebhookSecret: rec.Config["webhook_secret"],
+		}, httpClient))
+	}
+	s.logger.Info("provider hot-reloaded in registry", "provider", rec.Provider)
+}
+
+func defaultProviderFields(provider string) map[string]string {
+	switch provider {
+	case "payos":
+		return map[string]string{
+			"base_url":     "https://api-merchant.payos.vn",
+			"client_id":    "",
+			"api_key":      "",
+			"checksum_key": "",
+		}
+	case "vnpay":
+		return map[string]string{
+			"payment_url": "https://sandbox.vnpayment.vn/paymentv2/vpcpay.html",
+			"api_url":     "https://sandbox.vnpayment.vn/merchant_webapi/api/transaction",
+			"tmn_code":    "",
+			"hash_secret": "",
+		}
+	case "stripe":
+		return map[string]string{
+			"api_base_url":   "https://api.stripe.com",
+			"secret_key":     "",
+			"webhook_secret": "",
+		}
+	default:
+		return map[string]string{}
+	}
+}
+
+func maskSecret(s string) string {
+	if len(s) <= 6 {
+		return "••••••"
+	}
+	return s[:3] + "••••" + s[len(s)-3:]
 }
 
 // CreatePayment enforces strict Idempotency-Key semantics, resolves the target PSP via

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/lib/pq"
@@ -110,6 +111,13 @@ func (s *Store) Migrate(ctx context.Context) error {
 		fmt.Sprintf(`ALTER TABLE %s ENABLE ROW LEVEL SECURITY`, s.tbl("transactions")),
 		fmt.Sprintf(`ALTER TABLE %s ENABLE ROW LEVEL SECURITY`, s.tbl("webhook_events")),
 		fmt.Sprintf(`ALTER TABLE %s ENABLE ROW LEVEL SECURITY`, s.tbl("webhook_deliveries")),
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+			provider   TEXT PRIMARY KEY CHECK (provider IN ('payos','vnpay','stripe')),
+			enabled    BOOLEAN NOT NULL DEFAULT FALSE,
+			config     JSONB NOT NULL DEFAULT '{}'::jsonb,
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`, s.tbl("provider_configs")),
+		fmt.Sprintf(`ALTER TABLE %s ENABLE ROW LEVEL SECURITY`, s.tbl("provider_configs")),
 	}
 
 	for _, stmt := range stmts {
@@ -325,6 +333,212 @@ func (s *Store) RecordWebhookDelivery(ctx context.Context, rec domain.WebhookDel
 		rec.EventID, rec.PaymentID, rec.CallbackURL, rec.Status,
 		rec.AttemptCount, rec.LastHTTPStatus, rec.LastError,
 	)
+	return err
+}
+
+// ListPayments returns filtered, paginated transactions ordered newest-first.
+func (s *Store) ListPayments(ctx context.Context, filter domain.ListPaymentsFilter) ([]*domain.Payment, int64, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	var conds []string
+	var args []any
+	argIdx := 1
+
+	if filter.Status != "" {
+		conds = append(conds, fmt.Sprintf("status = $%d", argIdx))
+		args = append(args, string(filter.Status))
+		argIdx++
+	}
+	if p := strings.ToLower(strings.TrimSpace(filter.Provider)); p != "" {
+		conds = append(conds, fmt.Sprintf("provider = $%d", argIdx))
+		args = append(args, p)
+		argIdx++
+	}
+	if q := strings.TrimSpace(filter.Search); q != "" {
+		like := "%" + q + "%"
+		conds = append(conds, fmt.Sprintf("(id ILIKE $%d OR merchant_order_id ILIKE $%d OR COALESCE(provider_tx_id,'') ILIKE $%d)", argIdx, argIdx, argIdx))
+		args = append(args, like)
+		argIdx++
+	}
+
+	whereClause := ""
+	if len(conds) > 0 {
+		whereClause = " WHERE " + strings.Join(conds, " AND ")
+	}
+
+	var total int64
+	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM %s%s`, s.tbl("transactions"), whereClause)
+	if err := s.db.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	listQuery := fmt.Sprintf(`SELECT %s FROM %s%s ORDER BY created_at DESC LIMIT $%d OFFSET $%d`,
+		selectCols, s.tbl("transactions"), whereClause, argIdx, argIdx+1)
+	listArgs := append(append([]any{}, args...), limit, offset)
+
+	rows, err := s.db.QueryContext(ctx, listQuery, listArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var out []*domain.Payment
+	for rows.Next() {
+		p, err := scanPayment(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+// GetTransactionStats aggregates counts and succeeded volume by currency.
+func (s *Store) GetTransactionStats(ctx context.Context) (*domain.TransactionStats, error) {
+	stats := &domain.TransactionStats{
+		VolumeByCurrency: make(map[string]int64),
+	}
+
+	qCounts := fmt.Sprintf(`SELECT status, COUNT(*) FROM %s GROUP BY status`, s.tbl("transactions"))
+	rows, err := s.db.QueryContext(ctx, qCounts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var status string
+		var cnt int64
+		if err := rows.Scan(&status, &cnt); err != nil {
+			return nil, err
+		}
+		stats.TotalCount += cnt
+		switch domain.PaymentStatus(status) {
+		case domain.StatusSucceeded:
+			stats.SucceededCount += cnt
+		case domain.StatusPending, domain.StatusProcessing:
+			stats.PendingCount += cnt
+		case domain.StatusFailed, domain.StatusExpired:
+			stats.FailedCount += cnt
+		case domain.StatusRefunded:
+			stats.RefundedCount += cnt
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	qVol := fmt.Sprintf(`SELECT currency, COALESCE(SUM(amount), 0) FROM %s WHERE status = 'SUCCEEDED' GROUP BY currency`, s.tbl("transactions"))
+	vRows, err := s.db.QueryContext(ctx, qVol)
+	if err != nil {
+		return nil, err
+	}
+	defer vRows.Close()
+	for vRows.Next() {
+		var ccy string
+		var sum int64
+		if err := vRows.Scan(&ccy, &sum); err != nil {
+			return nil, err
+		}
+		stats.VolumeByCurrency[ccy] = sum
+	}
+	return stats, vRows.Err()
+}
+
+// ListWebhookDeliveries returns outbound webhook delivery attempts for a payment.
+func (s *Store) ListWebhookDeliveries(ctx context.Context, paymentID string) ([]domain.WebhookDeliveryRecord, error) {
+	q := fmt.Sprintf(`SELECT event_id, payment_id, callback_url, status, attempt_count, last_http_status, last_error, created_at
+		FROM %s WHERE payment_id = $1 ORDER BY created_at DESC LIMIT 50`, s.tbl("webhook_deliveries"))
+	rows, err := s.db.QueryContext(ctx, q, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.WebhookDeliveryRecord
+	for rows.Next() {
+		var r domain.WebhookDeliveryRecord
+		if err := rows.Scan(&r.EventID, &r.PaymentID, &r.CallbackURL, &r.Status, &r.AttemptCount, &r.LastHTTPStatus, &r.LastError, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListProviderConfigs returns all persisted PSP configurations.
+func (s *Store) ListProviderConfigs(ctx context.Context) ([]domain.ProviderConfigRecord, error) {
+	q := fmt.Sprintf(`SELECT provider, enabled, config, updated_at FROM %s ORDER BY provider ASC`, s.tbl("provider_configs"))
+	rows, err := s.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.ProviderConfigRecord
+	for rows.Next() {
+		var rec domain.ProviderConfigRecord
+		var cfgBytes []byte
+		if err := rows.Scan(&rec.Provider, &rec.Enabled, &cfgBytes, &rec.UpdatedAt); err != nil {
+			return nil, err
+		}
+		rec.Config = make(map[string]string)
+		if len(cfgBytes) > 0 {
+			_ = json.Unmarshal(cfgBytes, &rec.Config)
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// GetProviderConfig returns the persisted config for a single PSP.
+func (s *Store) GetProviderConfig(ctx context.Context, provider string) (*domain.ProviderConfigRecord, error) {
+	q := fmt.Sprintf(`SELECT provider, enabled, config, updated_at FROM %s WHERE provider = $1`, s.tbl("provider_configs"))
+	var rec domain.ProviderConfigRecord
+	var cfgBytes []byte
+	err := s.db.QueryRowContext(ctx, q, strings.ToLower(strings.TrimSpace(provider))).Scan(
+		&rec.Provider, &rec.Enabled, &cfgBytes, &rec.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, domain.ErrProviderNotFound
+		}
+		return nil, err
+	}
+	rec.Config = make(map[string]string)
+	if len(cfgBytes) > 0 {
+		_ = json.Unmarshal(cfgBytes, &rec.Config)
+	}
+	return &rec, nil
+}
+
+// UpsertProviderConfig inserts or updates a PSP's dynamic credentials.
+func (s *Store) UpsertProviderConfig(ctx context.Context, rec domain.ProviderConfigRecord) error {
+	cfgJSON := []byte("{}")
+	if len(rec.Config) > 0 {
+		b, err := json.Marshal(rec.Config)
+		if err != nil {
+			return err
+		}
+		cfgJSON = b
+	}
+	q := fmt.Sprintf(`INSERT INTO %s (provider, enabled, config, updated_at)
+		VALUES ($1, $2, $3, NOW())
+		ON CONFLICT (provider) DO UPDATE SET
+			enabled = EXCLUDED.enabled,
+			config = EXCLUDED.config,
+			updated_at = NOW()`, s.tbl("provider_configs"))
+	_, err := s.db.ExecContext(ctx, q, strings.ToLower(strings.TrimSpace(rec.Provider)), rec.Enabled, cfgJSON)
 	return err
 }
 
