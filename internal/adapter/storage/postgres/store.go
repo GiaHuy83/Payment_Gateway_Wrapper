@@ -528,7 +528,7 @@ func (s *Store) UpsertProviderConfig(ctx context.Context, rec domain.ProviderCon
 			enabled = EXCLUDED.enabled,
 			config = EXCLUDED.config,
 			updated_at = NOW()`, s.tbl("provider_configs"))
-	_, err := s.db.ExecContext(ctx, q, strings.ToLower(strings.TrimSpace(rec.Provider)), rec.Enabled, cfgJSON)
+	_, err = s.db.ExecContext(ctx, q, strings.ToLower(strings.TrimSpace(rec.Provider)), rec.Enabled, cfgJSON)
 	return err
 }
 
