@@ -492,10 +492,7 @@ func (s *Store) ListProviderConfigs(ctx context.Context) ([]domain.ProviderConfi
 		if err := rows.Scan(&rec.Provider, &rec.Enabled, &cfgBytes, &rec.UpdatedAt); err != nil {
 			return nil, err
 		}
-		rec.Config = make(map[string]string)
-		if len(cfgBytes) > 0 {
-			_ = json.Unmarshal(cfgBytes, &rec.Config)
-		}
+		rec.Config = decryptConfigJSON(cfgBytes)
 		out = append(out, rec)
 	}
 	return out, rows.Err()
@@ -515,22 +512,15 @@ func (s *Store) GetProviderConfig(ctx context.Context, provider string) (*domain
 		}
 		return nil, err
 	}
-	rec.Config = make(map[string]string)
-	if len(cfgBytes) > 0 {
-		_ = json.Unmarshal(cfgBytes, &rec.Config)
-	}
+	rec.Config = decryptConfigJSON(cfgBytes)
 	return &rec, nil
 }
 
 // UpsertProviderConfig inserts or updates a PSP's dynamic credentials.
 func (s *Store) UpsertProviderConfig(ctx context.Context, rec domain.ProviderConfigRecord) error {
-	cfgJSON := []byte("{}")
-	if len(rec.Config) > 0 {
-		b, err := json.Marshal(rec.Config)
-		if err != nil {
-			return err
-		}
-		cfgJSON = b
+	cfgJSON, err := encryptConfigJSON(rec.Config)
+	if err != nil {
+		return err
 	}
 	q := fmt.Sprintf(`INSERT INTO %s (provider, enabled, config, updated_at)
 		VALUES ($1, $2, $3, NOW())
